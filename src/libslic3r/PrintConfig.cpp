@@ -346,6 +346,7 @@ static t_config_enum_values s_keys_map_InfillPattern {
     { "tpmsd", ipTpmsD },
     { "tpmsfk", ipTpmsFK },
     { "gyroid", ipGyroid },
+    { "voronoi", ipVoronoi },
     { "concentric", ipConcentric },
     { "spiralinset", ipSpiralInset },
     { "hilbertcurve", ipHilbertCurve },
@@ -2004,17 +2005,25 @@ void PrintConfigDef::init_fff_params()
                      "3. If artifacts still appear, enable Extrusion Rate Smoothing (ERS) to further smooth the flow transitions.\n\n"
                      "Note: When this option is enabled, overhang perimeters are treated like overhangs, meaning the overhang speed is "
                      "applied even if the overhanging perimeter is part of a bridge.\n"
-                     "For example, when the perimeters are 100% overhanging, with no wall supporting them from underneath, the 75% overhang speed will be applied, limited by the bridge speed.");
+                     "For example, when the perimeters are 100% overhanging, with no wall supporting them from underneath, the 75-87% overhang speed will be applied, limited by the bridge speed.");
     def->mode = comAdvanced;
     def->nullable = true;
     def->set_default_value(new ConfigOptionBoolsNullable{ false });
 
+    // xgettext:no-c-format, no-boost-format
+    const char *overhang_speed_tooltip = L("Speeds for walls that overhang the layer below, by how much of their line width overhangs. "
+                                           "The speed blends from the wall speed at 10% to each speed in turn, and reaches each one at the "
+                                           "top of its range.\n"
+                                           "Above 87%, the last speed holds while \"Slow down for curled perimeters\" is on. Otherwise the "
+                                           "speed blends into the external bridge speed at 100%.\n"
+                                           "A percentage is taken of the outer wall speed for outer walls, and of the inner wall speed for "
+                                           "inner walls. 0 keeps the wall speed at that point.");
+
     def = this->add("overhang_1_4_speed", coFloatsOrPercents);
-    def->label = "10%";
+    def->label = "10-25%";
     def->category = L("Speed");
-    def->full_label = "10%";
-    //def->tooltip = L("Speed for line of wall which has degree of overhang between 10% and 25% line width. "
-    //                 "0 means using original wall speed.");
+    def->full_label = "10-25%";
+    def->tooltip = overhang_speed_tooltip;
     def->sidetext = L("mm/s or %");
     def->ratio_over = "outer_wall_speed";
     def->min = 0;
@@ -2023,11 +2032,10 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloatsOrPercentsNullable{FloatOrPercent(0, false)});
 
     def = this->add("overhang_2_4_speed", coFloatsOrPercents);
-    def->label = "25%";
+    def->label = "25-50%";
     def->category = L("Speed");
-    def->full_label = "25%";
-    //def->tooltip = L("Speed for line of wall which has degree of overhang between 25% and 50% line width. "
-    //                 "0 means using original wall speed.");
+    def->full_label = "25-50%";
+    def->tooltip = overhang_speed_tooltip;
     def->sidetext = L("mm/s or %");
     def->ratio_over = "outer_wall_speed";
     def->min = 0;
@@ -2036,11 +2044,10 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloatsOrPercentsNullable{FloatOrPercent(0, false)});
 
     def = this->add("overhang_3_4_speed", coFloatsOrPercents);
-    def->label = "50%";
+    def->label = "50-75%";
     def->category = L("Speed");
-    def->full_label = "50%";
-    //def->tooltip = L("Speed for line of wall which has degree of overhang between 50% and 75% line width. "
-    //                 "0 means using original wall speed.");
+    def->full_label = "50-75%";
+    def->tooltip = overhang_speed_tooltip;
     def->sidetext = L("mm/s or %");
     def->ratio_over = "outer_wall_speed";
     def->min = 0;
@@ -2049,11 +2056,10 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloatsOrPercentsNullable{FloatOrPercent(0, false)});
 
     def = this->add("overhang_4_4_speed", coFloatsOrPercents);
-    def->label = "75%";
+    def->label = "75-87%";
     def->category = L("Speed");
-    def->full_label = "75%";
-    //def->tooltip = L("Speed for line of wall which has degree of overhang between 75% and 100% line width. "
-    //                 "0 means using original wall speed.");
+    def->full_label = "75-87%";
+    def->tooltip = overhang_speed_tooltip;
     def->sidetext = L("mm/s or %");
     def->ratio_over = "outer_wall_speed";
     def->min = 0;
@@ -4056,6 +4062,7 @@ void PrintConfigDef::init_fff_params()
     def->enum_values.push_back("tpmsd");
     def->enum_values.push_back("tpmsfk");
     def->enum_values.push_back("gyroid");
+    def->enum_values.push_back("voronoi");
     def->enum_values.push_back("concentric");
     def->enum_values.push_back("hilbertcurve");
     def->enum_values.push_back("archimedeanchords");
@@ -4082,6 +4089,7 @@ void PrintConfigDef::init_fff_params()
     def->enum_labels.push_back(L("TPMS-D"));
     def->enum_labels.push_back(L("TPMS-FK"));
     def->enum_labels.push_back(L("Gyroid"));
+    def->enum_labels.push_back(L("Voronoi"));
     def->enum_labels.push_back(L("Concentric"));
     def->enum_labels.push_back(L("Hilbert Curve"));
     def->enum_labels.push_back(L("Archimedean Chords"));

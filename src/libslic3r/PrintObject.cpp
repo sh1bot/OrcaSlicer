@@ -32,6 +32,8 @@
 #include "Utils.hpp"
 #include "Fill/FillAdaptive.hpp"
 #include "Fill/Fill.hpp"
+#include "Fill/VoronoiPointCloud.hpp"
+#include "Fill/VoronoiInfill.hpp"
 #include "Fill/FillLightning.hpp"
 #include "Fill/AdaptiveInfillField.hpp"
 #include "format.hpp"
@@ -78,6 +80,7 @@
 
 #include <tbb/parallel_for.h>
 #include <tbb/parallel_invoke.h>
+#include <tbb/task_arena.h>
 #include <tbb/spin_mutex.h>
 #include <tbb/concurrent_unordered_set.h>
 
@@ -184,7 +187,12 @@ PrintBase::ApplyStatus PrintObject::set_instances(PrintInstances &&instances)
     	[](const PrintInstance& lhs, const PrintInstance& rhs) { return lhs.model_instance == rhs.model_instance && lhs.shift == rhs.shift; });
     if (! equal) {
         status = PrintBase::APPLY_STATUS_CHANGED;
-        if (m_print->invalidate_steps({ psSkirtBrim, psGCodeExport }) ||
+        // Tree supports stay inside the bed shape at the first instance, and all supports avoid the bed exclusion volumes at every instance.
+        const bool first_moved = instances.empty() || m_instances.empty() || instances.front().shift != m_instances.front().shift;
+        const bool support_follows_instances = this->has_support_material() &&
+            ((is_tree(m_config.support_type.value) && first_moved) || has_bed_exclude_volumes(m_print->config()));
+        if ((support_follows_instances && this->invalidate_step(posSupportMaterial)) ||
+            m_print->invalidate_steps({ psSkirtBrim, psGCodeExport }) ||
             (! equal_length && m_print->invalidate_step(psWipeTower)))
             status = PrintBase::APPLY_STATUS_INVALIDATED;
         m_instances = std::move(instances);
@@ -827,6 +835,22 @@ void PrintObject::prepare_infill()
     this->set_done(posPrepareInfill);
 }
 
+static bool uses_voronoi(const PrintObject &object)
+{
+    for (size_t i = 0; i < object.num_printing_regions(); ++i)
+        if (object.printing_region(i).config().sparse_infill_pattern == ipVoronoi)
+            return true;
+    return false;
+}
+
+static size_t infill_layer_grain_size(size_t count, bool reuse_network)
+{
+    // Balance network reuse against enough batches to occupy the available workers.
+    constexpr size_t maximum_batch = 16;
+    const size_t tasks = 2 * size_t(tbb::this_task_arena::max_concurrency());
+    return reuse_network ? std::min(maximum_batch, std::max(size_t(1), (count + tasks - 1) / tasks)) : 1;
+}
+
 void PrintObject::infill()
 {
     // prerequisites
@@ -835,13 +859,30 @@ void PrintObject::infill()
     if (this->set_started(posInfill)) {
         m_print->set_status(35, L("Generating infill toolpath"));
 
+        const bool has_voronoi = uses_voronoi(*this);
+
+        size_t completed_layers = 0;
+        std::mutex progress_mutex;
+        auto last_report = std::chrono::steady_clock::now();
+
+        const size_t layer_grain_size = infill_layer_grain_size(m_layers.size(), has_voronoi);
         BOOST_LOG_TRIVIAL(debug) << "Filling layers in parallel - start";
         tbb::parallel_for(
-            tbb::blocked_range<size_t>(0, m_layers.size()),
-            [this](const tbb::blocked_range<size_t>& range) {
+            tbb::blocked_range<size_t>(0, m_layers.size(), layer_grain_size),
+            [this, &completed_layers, &progress_mutex, &last_report](const tbb::blocked_range<size_t>& range) {
+                VoronoiEngineRegistry voronoi_engines;
                 for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
                     m_print->throw_if_canceled();
-                    m_layers[layer_idx]->make_fills(&m_adaptive_fill_octrees, this->m_lightning_generator.get());
+                    m_layers[layer_idx]->make_fills(&m_adaptive_fill_octrees, this->m_lightning_generator.get(), &voronoi_engines);
+                    std::lock_guard<std::mutex> lock(progress_mutex);
+                    ++completed_layers;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (completed_layers == m_layers.size() || now - last_report >= std::chrono::milliseconds(250)) {
+                        m_print->set_status(35 + int(5 * completed_layers / m_layers.size()),
+                            std::string(L("Generating infill toolpath")) + " (" + std::to_string(completed_layers) +
+                            " / " + std::to_string(m_layers.size()) + ")");
+                        last_report = now;
+                    }
                 }
             }
         );
@@ -1324,6 +1365,15 @@ AdaptiveInfillFields PrintObject::prepare_adaptive_infill_fields() const
     }
     return fields;
 }
+
+double PrintObject::voronoi_site_spacing(const PrintRegion &region) const
+{
+    const auto &config = region.config();
+    return Voronoi::PoissonPointCloud::nominal_spacing(
+        region.flow(*this, frInfill, m_config.layer_height.value).spacing() * config.fill_multiline.value,
+        m_config.layer_height.value, 0.01 * config.sparse_infill_density.value);
+}
+
 
 void PrintObject::clear_layers()
 {
@@ -3414,15 +3464,18 @@ void PrintObject::bridge_over_infill()
             layers_to_generate_infill.push_back(pair.first - 1);
         }
 
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, layers_to_generate_infill.size()), [po = static_cast<const PrintObject *>(this),
+        const bool has_voronoi = uses_voronoi(*this);
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, layers_to_generate_infill.size(),
+            infill_layer_grain_size(layers_to_generate_infill.size(), has_voronoi)), [po = static_cast<const PrintObject *>(this),
                                                                                             &layers_to_generate_infill,
                                                                                             &infill_lines](tbb::blocked_range<size_t> r) {
             PRINT_OBJECT_TIME_LIMIT_MILLIS(PRINT_OBJECT_TIME_LIMIT_DEFAULT);
+            VoronoiEngineRegistry voronoi_engines;
             for (size_t job_idx = r.begin(); job_idx < r.end(); job_idx++) {
                 size_t lidx = layers_to_generate_infill[job_idx];
                 infill_lines.at(
                     lidx) = po->get_layer(lidx)->generate_sparse_infill_polylines_for_anchoring(&po->m_adaptive_fill_octrees,
-                                                                                                po->m_lightning_generator.get());
+                                                                                                po->m_lightning_generator.get(), &voronoi_engines);
             }
         });
 #ifdef DEBUG_BRIDGE_OVER_INFILL
@@ -3876,6 +3929,15 @@ void PrintObject::bridge_over_infill()
                 total_fill_area   = closing(total_fill_area, float(SCALED_EPSILON));
                 expansion_area    = closing(expansion_area, float(SCALED_EPSILON));
                 expansion_area    = intersection(expansion_area, deep_infill_area);
+                // A bridge reaching into a region of another filament would print that region's area in its own filament.
+                std::map<unsigned int, Polygons> fill_area_by_filament;
+                for (const LayerRegion *region : layer->regions())
+                    append(fill_area_by_filament[region->region().extruder(frSolidInfill)], to_polygons(region->fill_expolygons));
+                if (fill_area_by_filament.size() > 1) {
+                    for (auto &filament_area : fill_area_by_filament)
+                        filament_area.second = closing(filament_area.second, float(SCALED_EPSILON));
+                } else
+                    fill_area_by_filament.clear();
                 // Orca: Preserve the real lower-layer anchors for every candidate in this
                 // layer. Replacing this shared set for one pattern also changes later regions,
                 // and synthetic straight lines can claim support where no infill is printed.
@@ -4051,6 +4113,10 @@ void PrintObject::bridge_over_infill()
                         const BoundingBox bridging_bbox = get_extents(bridging_area).inflated(SCALED_EPSILON);
                         bridging_area = intersection(bridging_area, ClipperUtils::clip_clipper_polygons_with_subject_bbox(limiting_area, bridging_bbox));
                         bridging_area = intersection(bridging_area, ClipperUtils::clip_clipper_polygons_with_subject_bbox(total_fill_area, bridging_bbox));
+                        if (!fill_area_by_filament.empty())
+                            bridging_area = intersection(bridging_area,
+                                                         ClipperUtils::clip_clipper_polygons_with_subject_bbox(
+                                                             fill_area_by_filament.at(candidate.region->region().extruder(frSolidInfill)), bridging_bbox));
                         bridging_area = diff(bridging_area, ClipperUtils::clip_clipper_polygons_with_subject_bbox(total_top_area, bridging_bbox));
                     }
                     if (!bridging_area.empty()) {
@@ -4480,8 +4546,9 @@ PrintRegionConfig region_config_from_model_volume(const PrintRegionConfig &defau
         config.sparse_infill_density.value = 0;
     else
         config.sparse_infill_density.value = std::min(config.sparse_infill_density.value, 100.);
-    if (config.fuzzy_skin.value != FuzzySkinType::None && (config.fuzzy_skin_point_distance.value < 0.01 || config.fuzzy_skin_thickness.value < 0.001))
-        config.fuzzy_skin.value = FuzzySkinType::None;
+    // None still allows painting, so invalid parameters must disable fuzzy skin outright.
+    if (config.fuzzy_skin.value != FuzzySkinType::Disabled_fuzzy && (config.fuzzy_skin_point_distance.value < 0.01 || config.fuzzy_skin_thickness.value < 0.001))
+        config.fuzzy_skin.value = FuzzySkinType::Disabled_fuzzy;
     return config;
 }
 

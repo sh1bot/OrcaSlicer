@@ -48,12 +48,15 @@ add_executable(${_TEST_NAME}_tests
     test_preset_options.cpp
     test_edge_grid.cpp
     test_elephant_foot_compensation.cpp
+    test_emboss.cpp
     test_expolygon.cpp
     test_exclusion_volumes.cpp
     test_fill_corner_smoothing.cpp
     test_filament_mixer.cpp
     test_fill_plane_path.cpp
     test_adaptive_infill_field.cpp
+    test_fill_voronoi.cpp
+    test_fill_voronoi_surface.cpp
     test_geometry.cpp
     test_measure.cpp
     test_kdtree.cpp
